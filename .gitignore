@@ -1,0 +1,26 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Environment
+.env
+*.env
+
+# Playwright MCP artifacts
+.playwright-mcp/
+
+# Claude config
+.claude/
+
+# OS
+.DS_Store
+Thumbs.db
