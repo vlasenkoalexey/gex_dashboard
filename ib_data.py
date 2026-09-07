@@ -3,6 +3,8 @@ Data layer for GEX Dashboard — multiple provider support.
 
 Providers:
   - Yahoo Finance:  yfinance (free, no account needed)
+  - Alpaca:         REST API — the only provider here with index options
+                    (SPX/VIX/XSP) *and* real open interest; requires API keys
   - Tradier:        REST API (free sandbox, paid production — requires API token)
   - IB TWS:         Interactive Brokers (spot price only, options via yfinance)
 
@@ -14,12 +16,44 @@ from ORATS, so we use those directly.
 import logging
 import math
 import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from typing import Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import requests
+
+
+# ---------------------------------------------------------------------------
+# .env loading
+#
+# Credentials live in a gitignored .env next to this module so they are not
+# passed on the command line or baked into the source. Real environment
+# variables always win, so a shell export can override the file.
+# ---------------------------------------------------------------------------
+
+def _load_dotenv(path: str = None) -> None:
+    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, val = line.partition("=")
+                key, val = key.strip(), val.strip().strip('"').strip("'")
+                if key and key not in os.environ:
+                    os.environ[key] = val
+    except Exception as exc:            # never let config reading kill startup
+        logging.getLogger(__name__).warning(f".env not loaded: {exc}")
+
+
+_load_dotenv()
 import yfinance as yf
 from ib_insync import IB, Index, Option, Stock, util
 from scipy.stats import norm
@@ -70,6 +104,53 @@ def _bs_delta(S: float, K: float, T: float, sigma: float, right: str,
         return call_delta if right == "C" else call_delta - 1.0
     except Exception:
         return 0.0
+
+
+def _bs_price(S: float, K: float, T: float, sigma: float, right: str,
+              r: float = RISK_FREE_RATE) -> float:
+    """Black-Scholes price. SPX/index options are European, so this is exact."""
+    if T <= 0 or sigma <= 0 or S <= 0 or K <= 0:
+        return 0.0
+    d1 = (math.log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
+    d2 = d1 - sigma * math.sqrt(T)
+    disc = math.exp(-r * T)
+    if right == "C":
+        return S * norm.cdf(d1) - K * disc * norm.cdf(d2)
+    return K * disc * norm.cdf(-d2) - S * norm.cdf(-d1)
+
+
+def _implied_vol(price: float, S: float, K: float, T: float, right: str,
+                 r: float = RISK_FREE_RATE) -> float:
+    """Invert Black-Scholes for sigma via bisection. 0.0 when not solvable.
+
+    Needed for providers that return quotes but no greeks — Alpaca's free
+    ``indicative`` feed omits greeks and IV entirely (they require the OPRA
+    subscription), so gamma has to be derived from the market price.
+    """
+    if price <= 0 or T <= 0 or S <= 0 or K <= 0:
+        return 0.0
+    # No-arbitrage bounds: outside them there is no sigma that fits.
+    intrinsic = max(0.0, (S - K * math.exp(-r * T)) if right == "C"
+                    else (K * math.exp(-r * T) - S))
+    if price < intrinsic - 1e-6 or price >= S * 1.5:
+        return 0.0
+
+    lo, hi = 1e-4, 5.0
+    try:
+        if _bs_price(S, K, T, hi, right, r) < price:
+            return 0.0                       # beyond 500% vol; treat as bad quote
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            if _bs_price(S, K, T, mid, right, r) < price:
+                lo = mid
+            else:
+                hi = mid
+            if hi - lo < 1e-6:
+                break
+    except (ValueError, OverflowError):
+        return 0.0
+    sigma = 0.5 * (lo + hi)
+    return sigma if 1e-3 < sigma < 4.99 else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -123,8 +204,24 @@ def _aggregate_gex(rows: list, symbol: str) -> pd.DataFrame:
 # Expirations fetcher (used to populate multi-select in UI)
 # ---------------------------------------------------------------------------
 
-def get_expirations(symbol: str, provider: str = "yahoo") -> list:
+def get_expirations(symbol: str, provider: str = "yahoo",
+                    force_refresh: bool = False) -> list:
     """Return list of available expiry date strings for a symbol."""
+    key = (provider or "yahoo", symbol)
+    if not force_refresh and EXPIRY_CACHE_TTL > 0:
+        with _cache_lock:
+            hit = _expiry_cache.get(key)
+        if hit is not None and (time.time() - hit[0]) < EXPIRY_CACHE_TTL:
+            return list(hit[1])
+
+    exps = _get_expirations_uncached(symbol, provider)
+    if EXPIRY_CACHE_TTL > 0 and exps:
+        with _cache_lock:
+            _expiry_cache[key] = (time.time(), list(exps))
+    return exps
+
+
+def _get_expirations_uncached(symbol: str, provider: str = "yahoo") -> list:
     cfg = SYMBOL_CONFIG[symbol]
     if provider == "tradier":
         if not TRADIER_TOKEN:
@@ -174,6 +271,7 @@ def fetch_gex_yfinance(
     expiry_dates: list = None,
 ) -> Tuple[pd.DataFrame, float]:
     """Fetch GEX via yfinance. Spot + chain from yfinance, gamma via Black-Scholes."""
+    n_contracts = n_no_oi = n_no_iv = 0
     cfg = SYMBOL_CONFIG[symbol]
     multiplier = cfg["multiplier"]
     yf_ticker = cfg["yf"]
@@ -230,6 +328,11 @@ def fetch_gex_yfinance(
                 oi = int(oi_raw) if oi_raw == oi_raw and oi_raw is not None else 0
                 vol = int(vol_raw) if vol_raw == vol_raw and vol_raw is not None else 0
 
+                n_contracts += 1
+                if oi <= 0:
+                    n_no_oi += 1
+                if iv <= 0:
+                    n_no_iv += 1
                 if iv <= 0 or oi <= 0:
                     continue
 
@@ -250,8 +353,27 @@ def fetch_gex_yfinance(
                     "notional_delta": abs(delta) * oi * multiplier * spot,
                 })
 
+    # Fail loudly when the feed has essentially no open interest. A handful of
+    # stray non-zero-OI contracts would otherwise produce a chart and "key
+    # levels" derived from noise, which looks authoritative and is meaningless.
+    # Yahoo publishes no open interest for index options (SPX, NDX, RUT ...),
+    # and GEX is gamma x OI, so nothing can be computed from that feed.
+    if n_contracts and n_no_oi >= 0.95 * n_contracts:
+        raise ValueError(
+            f"Yahoo Finance reports no open interest for {symbol} "
+            f"({n_no_oi}/{n_contracts} contracts have OI = 0), and GEX is "
+            f"gamma x open interest. This is a limitation of the Yahoo feed for "
+            f"index options, not a bad expiry selection - switch Provider to "
+            f"Tradier (needs TRADIER_TOKEN) or IB TWS for {symbol}, or use an "
+            f"ETF proxy such as SPY."
+        )
+
     if not rows:
-        raise ValueError(f"No valid GEX rows for {symbol} via yfinance")
+        raise ValueError(
+            f"No valid GEX rows for {symbol} via yfinance "
+            f"({n_contracts} contracts scanned; {n_no_oi} had no open interest, "
+            f"{n_no_iv} had no implied volatility)"
+        )
 
     return _aggregate_gex(rows, symbol), spot
 
@@ -495,6 +617,362 @@ class IBClient:
 # Unified fetch dispatcher
 # ═══════════════════════════════════════════════════════════════════════════
 
+# ═══════════════════════════════════════════════════════════════════════════
+# Provider: Alpaca
+#
+# Alpaca is the only provider here that covers *index* options (SPX, SPXW, VIX,
+# XSP, DJX) with real open interest, which Yahoo does not publish at all.
+#
+# It splits the data we need across two APIs:
+#   - Trading  /v2/options/contracts        -> strike, type, expiry, OPEN INTEREST
+#   - Data     /v1beta1/options/snapshots   -> greeks (gamma, delta), IV, volume
+# so a chain is assembled by joining the two on the OCC contract symbol.
+#
+# Spot comes from yfinance, as it does for the IB provider: Alpaca's equity
+# quote API does not cover cash indices, and Yahoo's *spot* for ^SPX is fine —
+# it is only Yahoo's open interest that is unusable for indices.
+# ═══════════════════════════════════════════════════════════════════════════
+
+ALPACA_API_KEY = os.environ.get("ALPACA_API_KEY") or os.environ.get("APCA_API_KEY_ID", "")
+ALPACA_SECRET_KEY = os.environ.get("ALPACA_SECRET_KEY") or os.environ.get("APCA_API_SECRET_KEY", "")
+# Contracts (with open interest) are served by the trading API; paper works too.
+ALPACA_TRADING_BASE = os.environ.get(
+    "ALPACA_TRADING_BASE",
+    "https://paper-api.alpaca.markets" if os.environ.get("ALPACA_PAPER") else "https://api.alpaca.markets",
+)
+ALPACA_DATA_BASE = os.environ.get("ALPACA_DATA_BASE", "https://data.alpaca.markets")
+# "opra" needs a paid subscription; "indicative" is the free fallback.
+ALPACA_FEED = os.environ.get("ALPACA_FEED", "")
+
+_ALPACA_SNAPSHOT_CHUNK = 100   # documented cap on ?symbols=
+# Concurrency for chain assembly. Alpaca's free tier allows 200 req/min, so 8
+# in flight stays well inside the budget while cutting wall-clock ~5x.
+_ALPACA_MAX_WORKERS = int(os.environ.get("ALPACA_MAX_WORKERS", "8"))
+
+
+def _alpaca_headers() -> dict:
+    return {
+        "APCA-API-KEY-ID": ALPACA_API_KEY,
+        "APCA-API-SECRET-KEY": ALPACA_SECRET_KEY,
+        "accept": "application/json",
+    }
+
+
+def _alpaca_get(base: str, path: str, params: dict) -> dict:
+    resp = requests.get(f"{base}{path}", headers=_alpaca_headers(),
+                        params=params, timeout=30)
+    if resp.status_code == 401:
+        raise ValueError(
+            "Alpaca rejected the credentials (401). Check ALPACA_API_KEY / "
+            "ALPACA_SECRET_KEY, and that they match the environment selected by "
+            "ALPACA_PAPER."
+        )
+    if resp.status_code == 403:
+        detail = ""
+        try:
+            detail = (resp.json() or {}).get("message", "")
+        except Exception:
+            pass
+        if "OPRA" in detail:
+            raise ValueError(
+                "Alpaca: the OPRA agreement is not signed on this account, so "
+                "real-time options data (and greeks) is unavailable. The free "
+                "indicative feed is used instead and implied volatility is "
+                "solved from quotes."
+            )
+        raise ValueError(
+            f"Alpaca returned 403 for {path}"
+            f"{': ' + detail if detail else ''}. Options data or index options "
+            f"may not be enabled on this account."
+        )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _alpaca_contracts(underlying: str, exp_str: str, lo: float, hi: float) -> list:
+    """Every active contract for one expiry inside the strike window.
+
+    This is the only Alpaca endpoint that carries open interest.
+    """
+    out, page_token = [], None
+    while True:
+        params = {
+            "underlying_symbols": underlying,
+            "expiration_date": exp_str,
+            "strike_price_gte": f"{lo:.2f}",
+            "strike_price_lte": f"{hi:.2f}",
+            "status": "active",
+            "limit": 10000,
+        }
+        if page_token:
+            params["page_token"] = page_token
+        data = _alpaca_get(ALPACA_TRADING_BASE, "/v2/options/contracts", params)
+        out.extend(data.get("option_contracts") or [])
+        page_token = data.get("next_page_token")
+        if not page_token:
+            return out
+
+
+def _alpaca_snapshot_batch(chunk: list) -> dict:
+    """One batch of <=100 contract symbols."""
+    out = {}
+    params = {"symbols": ",".join(chunk), "limit": 1000}
+    if ALPACA_FEED:
+        params["feed"] = ALPACA_FEED
+    page_token = None
+    while True:
+        if page_token:
+            params["page_token"] = page_token
+        try:
+            data = _alpaca_get(ALPACA_DATA_BASE, "/v1beta1/options/snapshots", params)
+        except Exception as exc:
+            # Greeks are recoverable (IV is solved from price below); open
+            # interest is not, so a snapshot failure degrades the fetch rather
+            # than killing it.
+            logger.warning(f"Alpaca snapshot batch failed: {exc}")
+            break
+        out.update(data.get("snapshots") or {})
+        page_token = data.get("next_page_token")
+        if not page_token:
+            break
+    return out
+
+
+def _alpaca_snapshots(symbols: list) -> dict:
+    """greeks + IV + volume, keyed by contract symbol.
+
+    Batched at the documented 100-symbol cap and fetched concurrently — a wide
+    strike window over several expiries is dozens of round trips, and doing
+    them in series is what made the dashboard look hung.
+    """
+    chunks = [symbols[i:i + _ALPACA_SNAPSHOT_CHUNK]
+              for i in range(0, len(symbols), _ALPACA_SNAPSHOT_CHUNK)]
+    if not chunks:
+        return {}
+    snaps = {}
+    with ThreadPoolExecutor(max_workers=min(_ALPACA_MAX_WORKERS, len(chunks))) as pool:
+        for part in pool.map(_alpaca_snapshot_batch, chunks):
+            snaps.update(part)
+    return snaps
+
+
+def fetch_gex_alpaca(
+    symbol: str,
+    max_expiry_days: int = 45,
+    strike_pct: float = 0.12,
+    expiry_dates: list = None,
+) -> Tuple[pd.DataFrame, float]:
+    """Fetch GEX via Alpaca. Contracts+OI from the trading API, greeks from data."""
+    if not (ALPACA_API_KEY and ALPACA_SECRET_KEY):
+        raise ValueError(
+            "Alpaca provider needs credentials: set ALPACA_API_KEY and "
+            "ALPACA_SECRET_KEY (or APCA_API_KEY_ID / APCA_API_SECRET_KEY), then "
+            "restart. Set ALPACA_PAPER=1 to use the paper endpoint."
+        )
+
+    cfg = SYMBOL_CONFIG[symbol]
+    underlying = cfg["yf"].lstrip("^")          # ^SPX -> SPX
+
+    spot = _yf_spot(cfg["yf"])
+    if spot is None:
+        raise ValueError(f"Cannot get spot price for {symbol}")
+    logger.info(f"[{symbol}] Spot={spot:.2f} (source: yfinance; chain: Alpaca)")
+
+    if expiry_dates:
+        valid_exps = list(expiry_dates)
+    else:
+        today = date.today()
+        valid_exps = [
+            e for e in get_expirations(symbol, provider="yahoo")
+            if 0 <= (datetime.strptime(e, "%Y-%m-%d").date() - today).days <= max_expiry_days
+        ]
+    if not valid_exps:
+        raise ValueError(f"No expirations selected for {symbol}")
+
+    lo, hi = spot * (1 - strike_pct), spot * (1 + strike_pct)
+    today = date.today()
+
+    def _one(exp_str):
+        try:
+            return _alpaca_contracts(underlying, exp_str, lo, hi)
+        except Exception as exc:
+            logger.warning(f"Alpaca contracts error for {exp_str}: {exc}")
+            return []
+
+    contracts = []
+    with ThreadPoolExecutor(max_workers=min(_ALPACA_MAX_WORKERS,
+                                            len(valid_exps))) as pool:
+        for part in pool.map(_one, valid_exps):
+            contracts.extend(part)
+    if not contracts:
+        raise ValueError(
+            f"Alpaca returned no option contracts for {underlying} in "
+            f"{valid_exps[0]}..{valid_exps[-1]} within {strike_pct:.0%} of spot. "
+            f"Index options require them to be enabled on the account."
+        )
+
+    # Only contracts with open interest can contribute to GEX (gamma x OI), so
+    # do not spend round trips fetching greeks for the rest.
+    live = [c for c in contracts if int(float(c.get("open_interest") or 0)) > 0]
+    logger.info(f"[{symbol}] Alpaca: {len(live)}/{len(contracts)} contracts have OI; "
+                f"fetching greeks for those only")
+    snaps = _alpaca_snapshots([c["symbol"] for c in live])
+
+    rows = []
+    n_contracts = n_no_oi = n_no_gamma = n_iv_solved = 0
+    for c in contracts:
+        try:
+            K = float(c["strike_price"])
+        except (TypeError, ValueError):
+            continue
+        oi = int(float(c.get("open_interest") or 0))
+        multiplier = float(c.get("multiplier") or cfg["multiplier"])
+        right = "C" if str(c.get("type", "")).lower().startswith("c") else "P"
+        exp_str = c["expiration_date"]
+        T = max((datetime.strptime(exp_str, "%Y-%m-%d").date() - today).days, 1) / 365.0
+
+        n_contracts += 1
+        if oi <= 0:
+            n_no_oi += 1
+            continue
+
+        snap = snaps.get(c["symbol"]) or {}
+        greeks = snap.get("greeks") or {}
+        iv = float(snap.get("impliedVolatility") or 0)
+        gamma = float(greeks.get("gamma") or 0)
+        delta = float(greeks.get("delta") or 0)
+
+        # The free "indicative" feed returns quotes but no greeks and no IV
+        # (those need the OPRA subscription), so back IV out of the price.
+        if iv <= 0:
+            q = snap.get("latestQuote") or {}
+            bid, ask = float(q.get("bp") or 0), float(q.get("ap") or 0)
+            if bid > 0 and ask > 0:
+                px = 0.5 * (bid + ask)
+            else:
+                px = float((snap.get("latestTrade") or {}).get("p") or 0) or \
+                     float((snap.get("dailyBar") or {}).get("c") or 0)
+            if px > 0:
+                iv = _implied_vol(px, spot, K, T, right)
+                n_iv_solved += 1
+
+        if gamma <= 0 and iv > 0:
+            gamma = _bs_gamma(spot, K, T, iv)
+        if delta == 0 and iv > 0:
+            delta = _bs_delta(spot, K, T, iv, right)
+        if gamma <= 0:
+            n_no_gamma += 1
+            continue
+
+        vol = int((snap.get("dailyBar") or {}).get("v") or 0)
+
+        gex = gamma * oi * multiplier * spot ** 2 * 0.01
+        if right == "P":
+            gex = -gex
+
+        rows.append({
+            "strike": K, "right": right, "expiry": exp_str,
+            "gamma": gamma, "iv": iv, "oi": oi, "vol": vol, "gex": gex,
+            "delta": delta,
+            "notional_delta": abs(delta) * oi * multiplier * spot,
+        })
+
+    if not rows:
+        raise ValueError(
+            f"No valid GEX rows for {symbol} via Alpaca ({n_contracts} contracts "
+            f"scanned; {n_no_oi} had no open interest, {n_no_gamma} yielded no "
+            f"gamma). Gamma needs either greeks (OPRA subscription) or a usable "
+            f"quote to back implied volatility out of."
+        )
+
+    logger.info(f"[{symbol}] Alpaca: {len(rows)} usable of {n_contracts} contracts "
+                f"({n_no_oi} no OI, {n_no_gamma} no gamma, {n_iv_solved} IV solved "
+                f"from price)")
+    return _aggregate_gex(rows, symbol), spot
+
+
+# ---------------------------------------------------------------------------
+# Provider capabilities
+#
+# Yahoo publishes no open interest for *index* options (SPX/NDX/RUT), and GEX is
+# gamma x open interest, so those pairings cannot work at all. Expose that as
+# data so the UI can grey the combination out instead of letting the user pick
+# it and then get an error.
+# ---------------------------------------------------------------------------
+
+PROVIDER_INFO = {
+    "yahoo":   {"label": "Yahoo Finance", "index_ok": False, "needs": ""},
+    "alpaca":  {"label": "Alpaca",        "index_ok": True,
+                "needs": "ALPACA_API_KEY + ALPACA_SECRET_KEY"},
+    "tradier": {"label": "Tradier",       "index_ok": True, "needs": "TRADIER_TOKEN"},
+    "ib":      {"label": "IB TWS",        "index_ok": True, "needs": ""},
+}
+
+
+def is_index_symbol(symbol: str) -> bool:
+    return SYMBOL_CONFIG.get(symbol, {}).get("sec_type") == "IND"
+
+
+def provider_ready(provider: str) -> bool:
+    """False when the provider is configured but missing its credentials."""
+    if provider == "alpaca":
+        return bool(ALPACA_API_KEY and ALPACA_SECRET_KEY)
+    if provider == "tradier":
+        return bool(TRADIER_TOKEN)
+    return True
+
+
+def symbol_supported(symbol: str, provider: str) -> bool:
+    info = PROVIDER_INFO.get(provider or "yahoo", PROVIDER_INFO["yahoo"])
+    return bool(info["index_ok"]) or not is_index_symbol(symbol)
+
+
+def unsupported_reason(symbol: str, provider: str) -> str:
+    info = PROVIDER_INFO.get(provider or "yahoo", PROVIDER_INFO["yahoo"])
+    if not symbol_supported(symbol, provider):
+        return f"{info['label']} has no open interest for index options"
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Chain cache
+#
+# Option chains are re-fetched on every symbol / strike-range / expiry change,
+# which is the bulk of the wall-clock cost (~0.1s per expiry). Cache the
+# assembled per-strike frame so flipping presets or symbols is instant, and let
+# the caller force a refetch (the Refresh button).
+#
+# Open interest only updates once a day (OCC publishes overnight), so a few
+# minutes of staleness costs nothing for GEX. GEX_CACHE_TTL=0 disables caching.
+# ---------------------------------------------------------------------------
+
+CHAIN_CACHE_TTL = float(os.environ.get("GEX_CACHE_TTL", "300"))
+EXPIRY_CACHE_TTL = float(os.environ.get("GEX_EXPIRY_CACHE_TTL", "900"))
+
+_chain_cache: dict = {}
+_expiry_cache: dict = {}
+_cache_lock = threading.Lock()
+
+
+def _chain_key(symbol, provider, strike_pct, expiry_dates):
+    return (provider or "yahoo", symbol, round(float(strike_pct or 0), 6),
+            tuple(sorted(expiry_dates or [])))
+
+
+def cache_clear() -> None:
+    """Drop every cached chain and expiry list."""
+    with _cache_lock:
+        _chain_cache.clear()
+        _expiry_cache.clear()
+    logger.info("cache cleared")
+
+
+def cache_stats() -> dict:
+    with _cache_lock:
+        return {"chains": len(_chain_cache), "expiries": len(_expiry_cache),
+                "ttl": CHAIN_CACHE_TTL}
+
+
 def fetch_gex(
     symbol: str,
     provider: str = "yahoo",
@@ -502,19 +980,52 @@ def fetch_gex(
     strike_pct: float = 0.12,
     ib_client: Optional[IBClient] = None,
     expiry_dates: list = None,
-) -> Tuple[pd.DataFrame, float]:
+    force_refresh: bool = False,
+    return_meta: bool = False,
+):
     """Fetch GEX data using the specified provider.
 
-    provider: "yahoo", "tradier", or "ib"
+    provider: "yahoo", "alpaca", "tradier", or "ib"
+
+    Results are cached for ``CHAIN_CACHE_TTL`` seconds; ``force_refresh``
+    bypasses (and replaces) the cached entry. With ``return_meta`` the call
+    returns ``(df, spot, meta)`` where meta describes cache age.
     """
-    if provider == "tradier":
-        return fetch_gex_tradier(symbol, max_expiry_days, strike_pct, expiry_dates=expiry_dates)
+    key = _chain_key(symbol, provider, strike_pct, expiry_dates)
+    now = time.time()
+
+    if not force_refresh and CHAIN_CACHE_TTL > 0:
+        with _cache_lock:
+            hit = _chain_cache.get(key)
+        if hit is not None:
+            ts, df, spot = hit
+            age = now - ts
+            if age < CHAIN_CACHE_TTL:
+                logger.info(f"[{symbol}] chain cache HIT (age {age:.0f}s)")
+                meta = {"cached": True, "age_s": age, "fetched_at": ts}
+                return (df.copy(), spot, meta) if return_meta else (df.copy(), spot)
+
+    if provider == "alpaca":
+        df, spot = fetch_gex_alpaca(symbol, max_expiry_days, strike_pct,
+                                    expiry_dates=expiry_dates)
+    elif provider == "tradier":
+        df, spot = fetch_gex_tradier(symbol, max_expiry_days, strike_pct,
+                                     expiry_dates=expiry_dates)
     elif provider == "ib":
         if ib_client is None:
             raise ValueError("IB provider requires a connected IBClient")
-        return ib_client.fetch_gex(symbol, max_expiry_days, strike_pct, expiry_dates=expiry_dates)
+        df, spot = ib_client.fetch_gex(symbol, max_expiry_days, strike_pct,
+                                       expiry_dates=expiry_dates)
     else:
-        return fetch_gex_yfinance(symbol, max_expiry_days, strike_pct, expiry_dates=expiry_dates)
+        df, spot = fetch_gex_yfinance(symbol, max_expiry_days, strike_pct,
+                                      expiry_dates=expiry_dates)
+
+    if CHAIN_CACHE_TTL > 0:
+        with _cache_lock:
+            _chain_cache[key] = (time.time(), df.copy(), spot)
+
+    meta = {"cached": False, "age_s": 0.0, "fetched_at": time.time()}
+    return (df, spot, meta) if return_meta else (df, spot)
 
 
 # ---------------------------------------------------------------------------

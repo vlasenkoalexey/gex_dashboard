@@ -17,8 +17,12 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from dash import Input, Output, State, dcc, html, ctx, dash_table
+from dash.exceptions import PreventUpdate
 
-from ib_data import SYMBOL_CONFIG, IBClient, compute_key_levels, fetch_gex as fetch_gex_data, get_expirations, TRADIER_TOKEN
+from ib_data import (SYMBOL_CONFIG, IBClient, compute_key_levels,
+                     fetch_gex as fetch_gex_data, get_expirations,
+                     cache_clear, PROVIDER_INFO, provider_ready,
+                     symbol_supported, unsupported_reason, TRADIER_TOKEN)
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -123,6 +127,9 @@ def labeled_dropdown(label: str, **kwargs) -> html.Div:
                     "borderRadius": "6px",
                 },
                 className="dark-dropdown",
+                # remember the last choice across reloads
+                persistence=True,
+                persistence_type="local",
                 **kwargs,
             ),
         ],
@@ -218,6 +225,26 @@ def _board_style_data_conditional() -> list:
     return rules
 
 
+def _provider_options() -> list:
+    """Provider list, disabling any whose credentials are absent."""
+    opts = []
+    for key, info in PROVIDER_INFO.items():
+        ready = provider_ready(key)
+        label = info["label"] if ready else f"{info['label']} — set {info['needs']}"
+        opts.append({"label": label, "value": key, "disabled": not ready})
+    return opts
+
+
+def _symbol_options(provider: str) -> list:
+    """Symbol list for a provider, disabling pairs that cannot produce GEX."""
+    opts = []
+    for sym in SYMBOL_CONFIG:
+        ok = symbol_supported(sym, provider)
+        label = sym if ok else f"{sym} — no OI on {PROVIDER_INFO[provider]['label']}"
+        opts.append({"label": label, "value": sym, "disabled": not ok})
+    return opts
+
+
 app.layout = dbc.Container(
     fluid=True,
     style={"backgroundColor": C["bg"], "minHeight": "100vh", "padding": "0"},
@@ -241,11 +268,7 @@ app.layout = dbc.Container(
                         labeled_dropdown(
                             "Provider",
                             id="dd-provider",
-                            options=[
-                                {"label": "Yahoo Finance", "value": "yahoo"},
-                                {"label": "Tradier",       "value": "tradier"},
-                                {"label": "IB TWS",        "value": "ib"},
-                            ],
+                            options=_provider_options(),
                             value="yahoo",
                             clearable=False,
                         ),
@@ -255,7 +278,7 @@ app.layout = dbc.Container(
                         labeled_dropdown(
                             "Symbol",
                             id="dd-symbol",
-                            options=[{"label": s, "value": s} for s in SYMBOL_CONFIG],
+                            options=_symbol_options("yahoo"),
                             value="SPY",
                             clearable=False,
                         ),
@@ -324,6 +347,8 @@ app.layout = dbc.Container(
                                         options=[],
                                         value=[],
                                         inline=True,
+                                        persistence=True,
+                                        persistence_type="local",
                                         labelStyle={
                                             "display": "inline-flex", "alignItems": "center",
                                             "marginRight": "8px", "marginBottom": "2px",
@@ -385,6 +410,12 @@ app.layout = dbc.Container(
                             ) for btn_id, info in LAYER_BUTTONS.items()],
                             style={"display": "inline-block"},
                         ),
+                        html.Button(
+                            "\u21bb Refresh", id="btn-refresh", n_clicks=0,
+                            title="Re-fetch the chain, bypassing the cache",
+                            style={**_BTN_BASE, "backgroundColor": "#444",
+                                   "color": "white", "marginLeft": "16px"},
+                        ),
                         html.Div(
                             [
                                 html.Label("Range: ", style={"color": C["muted"],
@@ -392,6 +423,8 @@ app.layout = dbc.Container(
                                 dcc.Slider(
                                     id="strike-range-slider",
                                     min=2, max=15, step=1, value=5,
+                                    persistence=True,
+                                    persistence_type="local",
                                     marks={i: f"±{i}%" for i in [2, 5, 8, 10, 15]},
                                     tooltip={"placement": "bottom"},
                                 ),
@@ -406,12 +439,25 @@ app.layout = dbc.Container(
                 # Main GEX profile chart
                 html.Div(
                     dcc.Loading(
-                        dcc.Graph(
-                            id="chart-gex-profile",
-                            config={"scrollZoom": True},
-                            style={"height": "72vh"},
-                        ),
+                        [
+                            dcc.Graph(
+                                id="chart-gex-profile",
+                                config={"scrollZoom": True},
+                                style={"height": "72vh"},
+                            ),
+                            # fetch_gex writes here, so the spinner covers the
+                            # data fetch itself and not just the redraw. Without
+                            # it the chart is idle during the slow part and the
+                            # app looks frozen.
+                            html.Div(id="fetch-status", style={"display": "none"}),
+                        ],
+                        type="circle",
                         color=C["blue"],
+                        # dim the stale chart and spin on top of it
+                        overlay_style={"visibility": "visible", "opacity": 0.25,
+                                       "filter": "blur(1px)"},
+                        delay_show=120,     # no flicker on instant cache hits
+                        delay_hide=120,
                     ),
                     style={**CARD_STYLE, "padding": "8px"},
                     className="mb-3",
@@ -446,7 +492,11 @@ app.layout = dbc.Container(
                                 style_cell_conditional=BOARD_STYLE_CELL_COND,
                                 style_data_conditional=_board_style_data_conditional(),
                             ),
+                            type="circle",
                             color=C["blue"],
+                            overlay_style={"visibility": "visible", "opacity": 0.3},
+                            delay_show=120,
+                            delay_hide=120,
                         ),
                     ],
                     style={**CARD_STYLE, "padding": "8px"},
@@ -464,6 +514,11 @@ app.layout = dbc.Container(
 
         # Hidden stores
         dcc.Store(id="store-gex"),
+        # html.Button has no persistence prop in Dash 4, so the layer toggles
+        # are persisted by hand: update_charts writes their state here, and
+        # restore_layers plays it back into n_clicks once on load.
+        dcc.Store(id="store-layers", storage_type="local"),
+        dcc.Store(id="layers-restored", data=False),
     ],
 )
 
@@ -583,9 +638,15 @@ app.index_string = '''
     Output("cl-expiry-dates", "value"),
     Input("dd-provider", "value"),
     Input("dd-symbol",   "value"),
+    State("cl-expiry-dates", "value"),
 )
-def populate_expiry_dates(provider, symbol):
-    """Fetch available expirations and pre-select the first week."""
+def populate_expiry_dates(provider, symbol, current_sel):
+    """Fetch available expirations and pre-select the first week.
+
+    Any currently-selected expiry that still exists is kept, so a selection
+    restored from local storage on page load survives instead of being reset
+    to the default week.
+    """
     try:
         exps = get_expirations(symbol, provider or "yahoo")
     except Exception:
@@ -614,7 +675,10 @@ def populate_expiry_dates(provider, symbol):
     if not default_sel and options:
         default_sel = [o["value"] for o in options[:3]]
 
-    return options, default_sel
+    # Keep a restored/existing selection when those expiries still exist.
+    valid = {o["value"] for o in options}
+    kept = [v for v in (current_sel or []) if v in valid]
+    return options, (kept or default_sel)
 
 
 # -- Preset buttons update the checklist selection ---------------------------
@@ -655,6 +719,21 @@ def apply_preset(n0, nw, nm, na, all_options):
         elif triggered == "btn-preset-all":
             selected.append(exp_str)
 
+    # 0DTE: if nothing expires today (weekend, holiday, or a symbol without
+    # daily expiries), fall back to the nearest expiry instead of selecting
+    # nothing -- an empty selection makes the dashboard look frozen.
+    if triggered == "btn-preset-0dte" and not selected:
+        future = []
+        for opt in (all_options or []):
+            try:
+                d = (datetime.strptime(opt["value"], "%Y-%m-%d").date() - today).days
+            except ValueError:
+                continue
+            if d >= 0:
+                future.append((d, opt["value"]))
+        if future:
+            selected = [min(future)[1]]
+
     # Highlight active preset
     classes = []
     for pid in PRESET_IDS:
@@ -668,29 +747,42 @@ def apply_preset(n0, nw, nm, na, all_options):
     Output("store-gex",    "data"),
     Output("alert-area",   "children"),
     Output("footer-ts",    "children"),
+    Output("fetch-status", "children"),
     Input("dd-provider",   "value"),
     Input("dd-symbol",     "value"),
     Input("dd-strikes",    "value"),
     Input("cl-expiry-dates", "value"),
+    Input("btn-refresh",   "n_clicks"),
 )
-def fetch_gex(provider, symbol, strike_pct, expiry_dates):
+def fetch_gex(provider, symbol, strike_pct, expiry_dates, n_refresh):
+    # Clear rather than no_update: leaving the old frame on screen under a new
+    # symbol/preset is what made an empty selection look like a frozen app.
     if not expiry_dates:
         return (
-            dash.no_update,
-            dbc.Alert("Select at least one expiry date", color="warning", duration=3000),
-            dash.no_update,
+            None,
+            dbc.Alert("Select at least one expiry date", color="warning",
+                      duration=4000),
+            "No expiry selected",
+            "",
         )
+
+    forced = ctx.triggered_id == "btn-refresh"
+    if forced:
+        cache_clear()
     try:
-        df, spot = fetch_gex_data(
+        df, spot, meta = fetch_gex_data(
             symbol,
             provider=provider or "yahoo",
             strike_pct=strike_pct,
             ib_client=ib,
             expiry_dates=expiry_dates,
+            force_refresh=forced,
+            return_meta=True,
         )
         levels = compute_key_levels(df, spot)
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        provider_label = {"yahoo": "Yahoo Finance", "tradier": "Tradier", "ib": "IB TWS"}.get(provider, provider)
+        provider_label = {"yahoo": "Yahoo Finance", "alpaca": "Alpaca",
+                          "tradier": "Tradier", "ib": "IB TWS"}.get(provider, provider)
 
         payload = {
             "df": df.to_dict("records"),
@@ -701,21 +793,34 @@ def fetch_gex(provider, symbol, strike_pct, expiry_dates):
         }
         n_dates = len(expiry_dates)
         extra = f" — {n_dates} expir{'y' if n_dates == 1 else 'ies'}"
+        if meta.get("cached"):
+            freshness = f"cached {meta['age_s']:.0f}s ago"
+            stamp = datetime.fromtimestamp(meta["fetched_at"]).strftime("%H:%M:%S")
+        else:
+            freshness = "fresh"
+            stamp = ts
         return (
             json.dumps(payload),
-            dbc.Alert(f"{symbol} via {provider_label} — {len(df)} strikes{extra}",
+            dbc.Alert(f"{symbol} via {provider_label} — {len(df)} strikes{extra}"
+                      f" ({freshness})",
                       color="success", duration=4000, dismissable=True),
-            f"Last updated: {ts} — {provider_label}",
+            f"Last updated: {stamp} — {provider_label} — {freshness}"
+            f" — Refresh to re-fetch",
+            ts,
         )
     except Exception as exc:
         logger.exception("fetch_gex error")
+        # Clear the store rather than no_update: leaving the previous symbol's
+        # data in place renders SPY numbers under an SPX header.
         return (
-            dash.no_update,
+            None,
             dbc.Alert(
-                [html.Strong("Data error: "), str(exc)],
+                [html.Strong(f"{symbol}: "), str(exc)],
                 color="danger", dismissable=True,
             ),
-            dash.no_update,
+            f"No data for {symbol} - last attempt "
+            f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            "",
         )
 
 
@@ -732,6 +837,7 @@ def fetch_gex(provider, symbol, strike_pct, expiry_dates):
     Output("btn-call-vol",       "style"),
     Output("btn-put-vol",        "style"),
     Output("btn-power-zone",     "style"),
+    Output("store-layers",       "data"),
     Input("store-gex",           "data"),
     Input("btn-net-gex",         "n_clicks"),
     Input("btn-ag",              "n_clicks"),
@@ -766,7 +872,7 @@ def update_charts(store_json, n_net, n_ag, n_coi, n_poi, n_cvol, n_pvol, n_pz,
     visible_layers = {LAYER_BUTTONS[bid]["layer"] for bid in _btn_ids if states[bid]}
 
     if not store_json:
-        return ("—", "—", "—", "—", _empty_fig("Loading…"), *styles)
+        return ("—", "—", "—", "—", _empty_fig("Loading…"), *styles, states)
 
     payload = json.loads(store_json)
     df     = pd.DataFrame(payload["df"])
@@ -807,7 +913,54 @@ def update_charts(store_json, n_net, n_ag, n_coi, n_poi, n_cvol, n_pvol, n_pz,
             profile_fig.update_layout(xaxis=xkw, yaxis=ykw)
 
     return (fmt_gex(tgex), fmt_price(gflip), fmt_price(cwall), fmt_price(pwall),
-            profile_fig, *styles)
+            profile_fig, *styles, states)
+
+
+# ---------------------------------------------------------------------------
+# Grey out symbols the selected provider cannot serve
+# ---------------------------------------------------------------------------
+
+@app.callback(
+    Output("dd-symbol", "options"),
+    Output("dd-symbol", "value"),
+    Input("dd-provider", "value"),
+    State("dd-symbol", "value"),
+)
+def sync_symbol_options(provider, current):
+    """Disable index symbols on providers without index open interest.
+
+    If the persisted symbol is one of those (e.g. SPX restored while Yahoo is
+    selected), move to the first supported symbol rather than leaving a
+    disabled value selected and erroring on fetch.
+    """
+    provider = provider or "yahoo"
+    opts = _symbol_options(provider)
+    if current and not symbol_supported(current, provider):
+        current = next((s for s in SYMBOL_CONFIG if symbol_supported(s, provider)),
+                       current)
+    return opts, current
+
+
+# ---------------------------------------------------------------------------
+# Restore persisted layer toggles (once per page load)
+# ---------------------------------------------------------------------------
+
+@app.callback(
+    [Output(bid, "n_clicks") for bid in _btn_ids] + [Output("layers-restored", "data")],
+    Input("store-layers", "modified_timestamp"),
+    State("store-layers", "data"),
+    State("layers-restored", "data"),
+)
+def restore_layers(_ts, saved, already_done):
+    """Play the saved on/off state back into n_clicks, exactly once.
+
+    update_charts writes store-layers on every interaction, which re-fires this
+    callback; the layers-restored flag (memory, so it resets each load) keeps it
+    to a single application per page load instead of fighting the user.
+    """
+    if already_done or not saved:
+        raise PreventUpdate
+    return [1 if saved.get(bid) else 0 for bid in _btn_ids] + [True]
 
 
 # ---------------------------------------------------------------------------
