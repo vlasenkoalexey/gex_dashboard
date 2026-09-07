@@ -59,6 +59,19 @@ def _bs_gamma(S: float, K: float, T: float, sigma: float, r: float = RISK_FREE_R
         return 0.0
 
 
+def _bs_delta(S: float, K: float, T: float, sigma: float, right: str,
+              r: float = RISK_FREE_RATE) -> float:
+    """Black-Scholes delta (calls positive, puts negative). Returns 0 on bad inputs."""
+    if T <= 0 or sigma <= 0 or S <= 0 or K <= 0:
+        return 0.0
+    try:
+        d1 = (math.log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
+        call_delta = norm.cdf(d1)
+        return call_delta if right == "C" else call_delta - 1.0
+    except Exception:
+        return 0.0
+
+
 # ---------------------------------------------------------------------------
 # Common aggregation (rows → GEX DataFrame)
 # ---------------------------------------------------------------------------
@@ -78,6 +91,12 @@ def _aggregate_gex(rows: list, symbol: str) -> pd.DataFrame:
     call_vol = raw[call_mask].groupby("strike")["vol"].sum()
     put_vol  = raw[put_mask].groupby("strike")["vol"].sum()
 
+    if "notional_delta" in raw.columns:
+        # Gross delta notional: |call delta| + |put delta|, mirroring abs_gex.
+        nd = raw.groupby("strike")["notional_delta"].sum()
+    else:  # provider did not supply delta
+        nd = None
+
     idx = net_gex.index
     df = pd.DataFrame({
         "strike":   idx,
@@ -90,6 +109,11 @@ def _aggregate_gex(rows: list, symbol: str) -> pd.DataFrame:
         "put_vol":  put_vol.reindex(idx, fill_value=0).values,
     }).sort_values("strike").reset_index(drop=True)
     df["ag"] = df["call_gex"] - df["put_gex"]
+    # Absolute gamma exposure = call GEX + |put GEX| (put_gex is stored negative)
+    df["abs_gex"] = df["ag"]
+    df["notional_delta"] = (
+        nd.reindex(df["strike"], fill_value=0).values if nd is not None else 0.0
+    )
 
     logger.info(f"[{symbol}] GEX computed for {len(df)} strikes")
     return df
@@ -217,9 +241,13 @@ def fetch_gex_yfinance(
                 if right == "P":
                     gex = -gex
 
+                delta = _bs_delta(spot, K, T, iv, right)
+
                 rows.append({
                     "strike": K, "right": right, "expiry": exp_str,
                     "gamma": gamma, "iv": iv, "oi": oi, "vol": vol, "gex": gex,
+                    "delta": delta,
+                    "notional_delta": abs(delta) * oi * multiplier * spot,
                 })
 
     if not rows:
@@ -357,9 +385,15 @@ def fetch_gex_tradier(
             if right == "P":
                 gex = -gex
 
+            delta = float(greeks.get("delta", 0) or 0)
+            if delta == 0 and iv > 0:
+                delta = _bs_delta(spot, K, T, iv, right)
+
             rows.append({
                 "strike": K, "right": right, "expiry": exp_str,
                 "gamma": gamma, "iv": iv, "oi": oi, "vol": vol, "gex": gex,
+                "delta": delta,
+                "notional_delta": abs(delta) * oi * multiplier * spot,
             })
 
     if not rows:

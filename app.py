@@ -16,7 +16,7 @@ import dash_bootstrap_components as dbc
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-from dash import Input, Output, State, dcc, html, ctx
+from dash import Input, Output, State, dcc, html, ctx, dash_table
 
 from ib_data import SYMBOL_CONFIG, IBClient, compute_key_levels, fetch_gex as fetch_gex_data, get_expirations, TRADIER_TOKEN
 
@@ -133,6 +133,91 @@ def labeled_dropdown(label: str, **kwargs) -> html.Div:
 # ---------------------------------------------------------------------------
 # Layout
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Strike board (per-strike options table)
+# ---------------------------------------------------------------------------
+BOARD_COLUMNS = [
+    {"name": "Strike",         "id": "strike"},
+    {"name": "Net GEX",        "id": "net_gex"},
+    {"name": "Abs GEX",        "id": "abs_gex"},
+    {"name": "Notional Delta", "id": "notional_delta"},
+    {"name": "Total OI",       "id": "total_oi"},
+    {"name": "Call OI",        "id": "call_oi"},
+    {"name": "Put OI",         "id": "put_oi"},
+    {"name": "Total Vol",      "id": "total_vol"},
+    {"name": "cVol",           "id": "cvol"},
+    {"name": "pVol",           "id": "pvol"},
+    {"name": "%",              "id": "pct"},
+]
+
+# Columns whose per-column maximum gets highlighted
+BOARD_MAX_COLS = ["net_gex", "abs_gex", "notional_delta", "total_oi",
+                  "call_oi", "put_oi", "total_vol", "cvol", "pvol"]
+
+_HL = "#647865"          # key-level / column-max highlight
+_BOARD_BG = "#1e1e1e"
+_BOARD_BORDER = "#3a3a3e"
+
+BOARD_STYLE_TABLE = {
+    "overflowX": "auto", "overflowY": "auto", "maxHeight": "850px",
+    "borderRadius": "12px", "border": "1px solid " + _BOARD_BORDER,
+    "backgroundColor": _BOARD_BG,
+}
+BOARD_STYLE_CELL = {
+    "backgroundColor": _BOARD_BG, "color": "#e0e0e0", "border": "none",
+    "borderBottom": "1px solid " + _BOARD_BORDER,
+    "borderRight": "1px solid " + _BOARD_BORDER,
+    "textAlign": "right", "padding": "10px 12px", "fontSize": "13px",
+    "fontFamily": '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+    "minWidth": "80px", "whiteSpace": "normal",
+}
+BOARD_STYLE_HEADER = {
+    "backgroundColor": _BOARD_BG, "color": "#aaa", "fontWeight": "600",
+    "border": "none", "borderBottom": "2px solid #4a4a4e",
+    "borderRight": "1px solid #4a4a4e", "textAlign": "right",
+    "padding": "12px 12px", "fontSize": "13px", "letterSpacing": "0.5px",
+    "textTransform": "uppercase", "position": "sticky", "top": "0", "zIndex": "10",
+}
+BOARD_STYLE_CELL_COND = [
+    {"if": {"column_id": "strike"}, "textAlign": "left", "paddingLeft": "16px",
+     "fontWeight": "600", "color": "white", "borderRight": "1px solid #5a5a5e",
+     "position": "sticky", "left": "0", "zIndex": "5", "backgroundColor": _BOARD_BG},
+    {"if": {"state": "hover"}, "backgroundColor": "rgba(30, 30, 30, 0.9)"},
+]
+
+
+def _board_style_data_conditional() -> list:
+    """Row/cell colouring: key-level rows, per-column maxima, spot row, sign colours."""
+    rules = [{"if": {"filter_query": "{row_highlight} = dark"},
+              "backgroundColor": _HL, "color": "white"}]
+    # per-column maximum (only when the row is not already a key-level row)
+    rules += [
+        {"if": {"column_id": c, "filter_query": '{sm_%s} = "yes"' % c},
+         "backgroundColor": _HL, "color": "white"}
+        for c in BOARD_MAX_COLS
+    ]
+    # strike nearest spot
+    rules.append({"if": {"filter_query": '{is_spot} = true && {row_highlight} = ""'},
+                  "backgroundColor": "rgba(255, 165, 0, 0.15)", "fontWeight": "bold"})
+    # signed / side colouring
+    rules += [
+        {"if": {"column_id": "net_gex", "filter_query": '{net_gex_raw} >= 0 && {row_highlight} = ""'}, "color": "#22b5ff"},
+        {"if": {"column_id": "net_gex", "filter_query": '{net_gex_raw} < 0 && {row_highlight} = ""'},  "color": "#f32d35"},
+        {"if": {"column_id": "abs_gex",        "filter_query": '{row_highlight} = ""'}, "color": "#7ec8ff"},
+        {"if": {"column_id": "notional_delta", "filter_query": '{row_highlight} = ""'}, "color": "#c9a0dc"},
+        {"if": {"column_id": "total_oi",       "filter_query": '{row_highlight} = ""'}, "color": "#e0e0e0", "fontWeight": "600"},
+        {"if": {"column_id": "call_oi",        "filter_query": '{row_highlight} = ""'}, "color": "#7ec8ff"},
+        {"if": {"column_id": "put_oi",         "filter_query": '{row_highlight} = ""'}, "color": "#ff7a7a"},
+        {"if": {"column_id": "cvol",           "filter_query": '{row_highlight} = ""'}, "color": "#22b5ff"},
+        {"if": {"column_id": "pvol",           "filter_query": '{row_highlight} = ""'}, "color": "#f32d35"},
+        {"if": {"column_id": "total_vol",      "filter_query": '{row_highlight} = ""'}, "color": "#e0e0e0", "fontWeight": "600"},
+        {"if": {"column_id": "pct", "filter_query": '{pct_raw} >= 0 && {row_highlight} = ""'}, "color": "#22b5ff", "fontWeight": "600"},
+        {"if": {"column_id": "pct", "filter_query": '{pct_raw} < 0 && {row_highlight} = ""'},  "color": "#f32d35", "fontWeight": "600"},
+        {"if": {"state": "active"}, "backgroundColor": "rgba(74, 158, 255, 0.2)"},
+    ]
+    return rules
+
+
 app.layout = dbc.Container(
     fluid=True,
     style={"backgroundColor": C["bg"], "minHeight": "100vh", "padding": "0"},
@@ -328,6 +413,42 @@ app.layout = dbc.Container(
                         ),
                         color=C["blue"],
                     ),
+                    style={**CARD_STYLE, "padding": "8px"},
+                    className="mb-3",
+                ),
+
+                # Strike board -- per-strike options table
+                html.Div(
+                    [
+                        html.Div(
+                            [
+                                html.Span("Strike Board",
+                                          style={"color": C["text"], "fontSize": "14px",
+                                                 "fontWeight": "600", "marginRight": "12px"}),
+                                html.Span(id="board-info",
+                                          style={"color": C["muted"], "fontSize": "12px"}),
+                            ],
+                            style={"padding": "4px 6px 10px 6px"},
+                        ),
+                        dcc.Loading(
+                            dash_table.DataTable(
+                                id="strike-board",
+                                columns=BOARD_COLUMNS,
+                                data=[],
+                                cell_selectable=False,
+                                row_selectable=False,
+                                page_action="none",
+                                sort_action="native",
+                                sort_mode="multi",
+                                style_table=BOARD_STYLE_TABLE,
+                                style_cell=BOARD_STYLE_CELL,
+                                style_header=BOARD_STYLE_HEADER,
+                                style_cell_conditional=BOARD_STYLE_CELL_COND,
+                                style_data_conditional=_board_style_data_conditional(),
+                            ),
+                            color=C["blue"],
+                        ),
+                    ],
                     style={**CARD_STYLE, "padding": "8px"},
                     className="mb-3",
                 ),
@@ -687,6 +808,133 @@ def update_charts(store_json, n_net, n_ag, n_coi, n_poi, n_cvol, n_pvol, n_pz,
 
     return (fmt_gex(tgex), fmt_price(gflip), fmt_price(cwall), fmt_price(pwall),
             profile_fig, *styles)
+
+
+# ---------------------------------------------------------------------------
+# Strike board callback
+# ---------------------------------------------------------------------------
+
+def _fmt_int(v) -> str:
+    try:
+        return "{:,}".format(int(round(float(v))))
+    except Exception:
+        return "-"
+
+
+def _fmt_usd(v) -> str:
+    try:
+        return "${:,}".format(int(round(float(v))))
+    except Exception:
+        return "-"
+
+
+def _fmt_strike(v: float) -> str:
+    return "{:,.0f}".format(v) if float(v).is_integer() else "{:,.2f}".format(v)
+
+
+@app.callback(
+    Output("strike-board", "data"),
+    Output("board-info",   "children"),
+    Input("store-gex",           "data"),
+    Input("strike-range-slider", "value"),
+)
+def update_strike_board(store_json, strike_pct):
+    if not store_json:
+        return [], "-"
+
+    payload = json.loads(store_json)
+    df      = pd.DataFrame(payload["df"])
+    spot    = payload["spot"]
+    levels  = payload.get("levels") or {}
+    symbol  = payload.get("symbol", "")
+
+    if df.empty:
+        return [], "No data"
+
+    # Same strike window as the chart, so table and chart always agree
+    pct = (strike_pct or 5) / 100
+    df = df[(df["strike"] >= spot * (1 - pct)) & (df["strike"] <= spot * (1 + pct))].copy()
+    if df.empty:
+        return [], "No strikes in the selected range"
+
+    df["total_oi"]  = df["call_oi"] + df["put_oi"]
+    df["total_vol"] = df["call_vol"] + df["put_vol"]
+    if "abs_gex" not in df.columns:            # older cached payloads
+        df["abs_gex"] = df["call_gex"] - df["put_gex"]
+    if "notional_delta" not in df.columns:
+        df["notional_delta"] = 0.0
+
+    # Each strike's share of total absolute gamma, signed by its net GEX
+    total_abs = float(df["abs_gex"].abs().sum())
+    df["pct_raw"] = (df["net_gex"] / total_abs * 100.0) if total_abs else 0.0
+
+    # -- Key-level strikes get a highlighted row --------------------------
+    key_strikes = set()
+
+    def _nearest(value):
+        if value is None:
+            return None
+        return float(df.iloc[(df["strike"] - float(value)).abs().argmin()]["strike"])
+
+    for lvl in ("gamma_flip", "call_wall", "put_wall"):
+        k = _nearest(levels.get(lvl))
+        if k is not None:
+            key_strikes.add(k)
+    for col, how in (("abs_gex", "max"), ("net_gex", "max"), ("net_gex", "min")):
+        idx = df[col].idxmax() if how == "max" else df[col].idxmin()
+        key_strikes.add(float(df.loc[idx, "strike"]))
+
+    spot_strike = _nearest(spot)
+
+    # -- Per-column maxima (skipped on rows already highlighted) ----------
+    col_src = {c: ("call_vol" if c == "cvol" else "put_vol" if c == "pvol" else c)
+               for c in BOARD_MAX_COLS}
+    col_max = {c: float(df[src].max()) for c, src in col_src.items() if src in df.columns}
+
+    df = df.sort_values("strike", ascending=False)
+
+    rows = []
+    for _, r in df.iterrows():
+        strike = float(r["strike"])
+        is_key = strike in key_strikes
+        row = {
+            "strike":         _fmt_strike(strike),
+            "net_gex":        _fmt_int(r["net_gex"]),
+            "abs_gex":        _fmt_int(r["abs_gex"]),
+            "notional_delta": _fmt_usd(r["notional_delta"]),
+            "total_oi":       _fmt_int(r["total_oi"]),
+            "call_oi":        _fmt_int(r["call_oi"]),
+            "put_oi":         _fmt_int(r["put_oi"]),
+            "total_vol":      _fmt_int(r["total_vol"]),
+            "cvol":           _fmt_int(r["call_vol"]),
+            "pvol":           _fmt_int(r["put_vol"]),
+            "pct":            "{:+.2f}%".format(r["pct_raw"]),
+            # raw values drive the conditional styling
+            "net_gex_raw":    float(r["net_gex"]),
+            "abs_gex_raw":    float(r["abs_gex"]),
+            "pct_raw":        float(r["pct_raw"]),
+            "is_spot":        strike == spot_strike,
+            "row_highlight":  "dark" if is_key else "",
+        }
+        for c, src in col_src.items():
+            hit = (not is_key and src in df.columns and c in col_max
+                   and float(r[src]) == col_max[c])
+            row["sm_" + c] = "yes" if hit else ""
+        rows.append(row)
+
+    total_gex = levels.get("total_gex")
+    regime = "-"
+    if total_gex is not None:
+        regime = "Positive" if total_gex >= 0 else "Negative"
+    if total_gex is None:
+        gamma_txt = "-"
+    elif abs(total_gex) >= 1e9:
+        gamma_txt = "${:+.2f} Bn".format(total_gex / 1e9)
+    else:
+        gamma_txt = "${:+.1f} Mn".format(total_gex / 1e6)
+    info = ("Spot: {:,.2f}  |  Total Gamma: {}  |  Regime: {}  |  {} strikes  |  {}"
+            .format(spot, gamma_txt, regime, len(rows), symbol))
+    return rows, info
 
 
 # ---------------------------------------------------------------------------
